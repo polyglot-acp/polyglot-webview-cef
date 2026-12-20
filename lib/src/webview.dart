@@ -460,6 +460,8 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
   late final _focusNode = FocusNode();
   bool isPrimaryFocus = false;
   WebviewTooltip? _tooltip;
+  Offset? _lastPointerGlobalPos;
+  bool _pointerInside = false;
   MouseCursor _mouseType = SystemMouseCursors.basic;
   bool? _hasNativeKeySupport;
   double _scrollRemainderX = 0.0;
@@ -530,8 +532,18 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
     };
 
     _controller._onToolTip = (final String text) {
-      _tooltip ??= WebviewTooltip(_key.currentContext!);
-      _tooltip?.showToolTip(text);
+      if (text.trim().isEmpty) {
+        _tooltip?.hide();
+        return;
+      }
+      final ctx = _key.currentContext;
+      if (!mounted || !_pointerInside || _lastPointerGlobalPos == null || ctx == null) {
+        _tooltip?.hide();
+        return;
+      }
+      final tooltip = _tooltip ??= WebviewTooltip(ctx);
+      tooltip.cursorOffset = _lastPointerGlobalPos!;
+      tooltip.showToolTip(text);
     };
 
     _controller._onCursorChanged = (int type) {
@@ -676,6 +688,8 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
 
   @override
   void dispose() {
+    _tooltip?.dispose();
+    _tooltip = null;
     _composingText = '';
     detachTextInputClient();
     if (_controller.value && !_controller._isDisposed) {
@@ -705,6 +719,7 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
             attachTextInputClient();
           }
         } else {
+          _tooltip?.hide();
           _controller.setClientFocus(false);
           detachTextInputClient();
         }
@@ -723,10 +738,13 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
       child: SizeChangedLayoutNotifier(
         child: Listener(
           onPointerHover: (ev) {
+            _pointerInside = true;
+            _lastPointerGlobalPos = ev.position;
             _controller._cursorMove(ev.localPosition);
             _tooltip?.cursorOffset = ev.position;
           },
           onPointerDown: (ev) {
+            _tooltip?.hide();
             if (!_focusNode.hasFocus) {
               _focusNode.requestFocus();
             }
@@ -751,12 +769,14 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
             _controller._cursorDragging(ev.localPosition);
           },
           onPointerCancel: (ev) {
+            _tooltip?.hide();
             if (ev.kind == PointerDeviceKind.touch) {
               _controller._sendTouchEvent(_TouchType.cancel, ev);
             }
           },
           onPointerSignal: (signal) {
             if (signal is PointerScrollEvent) {
+              _tooltip?.hide();
               GestureBinding.instance.pointerSignalResolver.register(
                 signal,
                 (PointerSignalEvent resolved) {
@@ -771,6 +791,7 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
             }
           },
           onPointerPanZoomUpdate: (event) {
+            _tooltip?.hide();
             // Trackpad panDelta already matches CEF's wheel sign convention
             // (negative = content moves up/left = scroll down/right).
             _dispatchScroll(
@@ -785,6 +806,14 @@ class WebViewState extends State<WebView> with WebeViewTextInput {
           },
           child: MouseRegion(
             cursor: _mouseType,
+            onEnter: (ev) {
+              _pointerInside = true;
+              _lastPointerGlobalPos = ev.position;
+            },
+            onExit: (_) {
+              _pointerInside = false;
+              _tooltip?.hide();
+            },
             child: Texture(textureId: _controller._textureId),
           ),
         ),
