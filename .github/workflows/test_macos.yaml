@@ -38,6 +38,7 @@ jobs:
       - name: Download CEF and build libcef_dll_wrapper
         run: bash macos/scripts/download_cef.sh
       - run: flutter --version
+      - run: flutter config --no-enable-swift-package-manager
       - name: Analyze plugin
         run: flutter analyze
       - name: Analyze example
@@ -64,7 +65,9 @@ jobs:
         run: brew install ninja cmake
       - name: Build example app
         working-directory: example
-        run: flutter build macos --release
+        run: |
+          flutter config --no-enable-swift-package-manager
+          flutter build macos --release
       - name: Check every Mach-O binary is universal
         run: |
           set -eo pipefail
