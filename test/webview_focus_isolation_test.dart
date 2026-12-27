@@ -1,7 +1,7 @@
 // Added by Polyglot Contributors (2026): explicit click-to-focus and IME isolation tests (Apache-2.0)
 
-import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
+import 'package:flutter/widgets.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:webview_cef/webview_cef.dart';
 
@@ -50,38 +50,40 @@ void main() {
       });
 
       await tester.pumpWidget(
-        MaterialApp(
-          home: Scaffold(
-            body: Row(
-              children: [
-                Expanded(
-                  child: TextField(
-                    controller: textController,
-                    focusNode: textFocus,
-                    autofocus: true,
-                  ),
+        Directionality(
+          textDirection: TextDirection.ltr,
+          child: Row(
+            children: [
+              Expanded(
+                child: EditableText(
+                  controller: textController,
+                  focusNode: textFocus,
+                  style: const TextStyle(color: Color(0xFF000000)),
+                  cursorColor: const Color(0xFF000000),
+                  backgroundCursorColor: const Color(0xFFCCCCCC),
+                  autofocus: true,
                 ),
-                Expanded(child: controller.webviewWidget),
-              ],
-            ),
+              ),
+              Expanded(child: controller.webviewWidget),
+            ],
           ),
         ),
       );
       await tester.pump(const Duration(milliseconds: 100));
 
-      // Mounting WebView alongside an active TextField must NOT steal focus.
+      // Mounting WebView alongside an active EditableText must NOT steal focus.
       expect(textFocus.hasFocus, isTrue);
       expect(focusChanges(), isNot(contains(true)));
 
       // A webpage firing onFocusedNodeChangeMessage(true) while unfocused must
-      // NOT steal Flutter focus or TextInput from the TextField.
+      // NOT steal Flutter focus or TextInput from the EditableText.
       controller.onFocusedNodeChangeMessage?.call(true);
       await tester.pump();
       expect(textFocus.hasFocus, isTrue);
       expect(focusChanges(), isNot(contains(true)));
 
-      // Typing into the TextField still works cleanly.
-      await tester.enterText(find.byType(TextField), 'hello polyglot');
+      // Typing into the EditableText still works cleanly.
+      await tester.enterText(find.byType(EditableText), 'hello polyglot');
       expect(textController.text, 'hello polyglot');
 
       calls.clear();
@@ -94,8 +96,8 @@ void main() {
 
       calls.clear();
 
-      // Clicking back into the TextField immediately blurs CEF.
-      await tester.tap(find.byType(TextField));
+      // Clicking back into the EditableText immediately blurs CEF.
+      await tester.tap(find.byType(EditableText));
       await tester.pump();
       expect(textFocus.hasFocus, isTrue);
       expect(focusChanges(), contains(false));
@@ -112,7 +114,10 @@ void main() {
     });
 
     await tester.pumpWidget(
-      MaterialApp(home: Scaffold(body: controller.webviewWidget)),
+      Directionality(
+        textDirection: TextDirection.ltr,
+        child: controller.webviewWidget,
+      ),
     );
     await tester.pump(const Duration(milliseconds: 100));
 
@@ -123,7 +128,12 @@ void main() {
     calls.clear();
 
     // Unmount the WebView widget without closing the controller yet.
-    await tester.pumpWidget(const MaterialApp(home: Scaffold(body: SizedBox())));
+    await tester.pumpWidget(
+      const Directionality(
+        textDirection: TextDirection.ltr,
+        child: SizedBox(),
+      ),
+    );
     await tester.pump();
     expect(focusChanges(), contains(false));
   });
