@@ -18,6 +18,7 @@ namespace webview_cef {
         // GPU accelerated frame (shared texture handle from OnAcceleratedPaint).
         virtual void onAcceleratedFrame(const void* sharedHandle, int width, int height, int format){}
         int64_t textureId = 0;
+        int browserId = 0;
         bool isFocused = false;
         // IME state for THIS browser (a single plugin can host several). The
         // macOS key router consults the focused browser's state so one webview's
@@ -38,6 +39,11 @@ namespace webview_cef {
         bool getAnyBrowserFocused();
         // Drive one external BeginFrame for this plugin's browsers (GPU path).
         void tickBeginFrame();
+        // Propagate host visibility to all live browsers (WasHidden(!visible)).
+        void setHostVisible(bool visible);
+        // Close all live browsers and release their renderer slots.
+        void closeAllBrowsers(bool force_close = true);
+        size_t liveBrowserCount() const;
         // IME state of the currently focused browser (see WebviewTexture). The
         // macOS key router uses these to send text/composition keys to the OS
         // IME and navigation/control keys to CEF. Per-browser, so one webview's
@@ -75,6 +81,11 @@ namespace webview_cef {
     void setMacCEFPaths(const std::string& subprocessPath,
                         const std::string& frameworkDirPath,
                         const std::string& mainBundlePath);
+#endif
+#ifdef OS_WIN
+    // Windows out-of-process host: point CEF at webview_cef_host.exe so
+    // GPU/Renderer/Network/Utility subprocesses spawn from the helper binary.
+    void setWinBrowserSubprocessPath(const std::wstring& subprocessPath);
 #endif
     void doMessageLoopWork();
     void SwapBufferFromBgraToRgba(void* _dest, const void* _src, int width, int height);

@@ -40,6 +40,13 @@ namespace webview_cef {
 		g_macMainBundlePath = mainBundlePath;
 	}
 #endif
+#ifdef OS_WIN
+	std::wstring g_winSubprocessPath;
+
+	void setWinBrowserSubprocessPath(const std::wstring& subprocessPath) {
+		g_winSubprocessPath = subprocessPath;
+	}
+#endif
 
 	WebviewPlugin::WebviewPlugin() {
 		m_handler = new WebviewHandler();
@@ -284,6 +291,7 @@ namespace webview_cef {
                 if (m_invokeFunc && m_createTextureFunc)
                 {
                     std::shared_ptr<WebviewTexture> renderer = m_createTextureFunc();
+                    renderer->browserId = nBrowserId;
                     m_renderers[nBrowserId] = renderer;
                     WValue* bId = webview_value_new_int(nBrowserId);
                     WValue* tId = webview_value_new_int(renderer->textureId);
@@ -388,7 +396,7 @@ namespace webview_cef {
 							}
 						}
 					}
-					else{
+					else if (webview_value_get_type(values) == Webview_Value_Type_String){
 						userAgent = CefString(webview_value_get_string(values));
 					}
 				}
@@ -404,8 +412,17 @@ namespace webview_cef {
 			initCallback();
 			result(1, nullptr);
 		}
+		else if (name.compare("setVisible") == 0) {
+			bool visible = true;
+			if (values != nullptr && webview_value_get_type(values) == Webview_Value_Type_Bool) {
+				visible = webview_value_get_bool(values);
+			}
+			setHostVisible(visible);
+			result(1, nullptr);
+		}
 		else if (name.compare("quit") == 0) {
 			//only call this method when you want to quit the app
+			closeAllBrowsers(true);
 			stopCEF();
 			result(1, nullptr);
 		}
@@ -420,10 +437,15 @@ namespace webview_cef {
 			std::string url = webview_value_get_string(values);
 			m_handler->createBrowser(url, [=, this](int browserId) {
 				std::shared_ptr<WebviewTexture> renderer = m_createTextureFunc();
+				renderer->browserId = browserId;
 				m_renderers[browserId] = renderer;
 				WValue	*response = webview_value_new_list();
-				webview_value_append(response, webview_value_new_int(browserId));
-				webview_value_append(response, webview_value_new_int(renderer->textureId));
+				WValue *bIdVal = webview_value_new_int(browserId);
+				WValue *tIdVal = webview_value_new_int(renderer->textureId);
+				webview_value_append(response, bIdVal);
+				webview_value_append(response, tIdVal);
+				webview_value_unref(bIdVal);
+				webview_value_unref(tIdVal);
 				result(1, response);
 				webview_value_unref(response);
 			});
@@ -431,8 +453,10 @@ namespace webview_cef {
 		else if (name.compare("close") == 0) {
 			int browserId = int(webview_value_get_int(values));
 			m_handler->closeBrowser(browserId);
-			if(m_renderers.find(browserId) != m_renderers.end() && m_renderers[browserId] != nullptr) {
-				m_renderers[browserId].reset();
+			auto rit = m_renderers.find(browserId);
+			if(rit != m_renderers.end()) {
+				rit->second.reset();
+				m_renderers.erase(rit);
 			}
 			result(1, nullptr);
 		}
@@ -712,7 +736,7 @@ namespace webview_cef {
 			});
 		}
 		else {
-			result = 0;
+			result(0, nullptr);
 		}
 	}
 
@@ -818,6 +842,24 @@ namespace webview_cef {
 			return;
 		}
 		m_handler->sendExternalBeginFrame();
+	}
+
+	void WebviewPlugin::setHostVisible(bool visible){
+		if (!isCefInitialized || !m_handler) {
+			return;
+		}
+		m_handler->setHostVisible(visible);
+	}
+
+	void WebviewPlugin::closeAllBrowsers(bool force_close){
+		if (m_handler) {
+			m_handler->CloseAllBrowsers(force_close);
+		}
+		m_renderers.clear();
+	}
+
+	size_t WebviewPlugin::liveBrowserCount() const{
+		return m_handler ? m_handler->browserCount() : 0;
 	}
 	
 	int WebviewPlugin::cursorAction(WValue *args, std::string name) {
@@ -943,6 +985,11 @@ namespace webview_cef {
 #else
 		//cef message run in another thread on windows/linux
 		cefs.multi_threaded_message_loop = true;
+#ifdef OS_WIN
+		if (!g_winSubprocessPath.empty()) {
+			CefString(&cefs.browser_subprocess_path) = g_winSubprocessPath;
+		}
+#endif
 #endif
 		if(CefInitialize(mainArgs, cefs, app.get(), nullptr)){
 			isCefInitialized = true;

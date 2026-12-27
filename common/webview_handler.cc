@@ -316,12 +316,31 @@ void WebviewHandler::CloseAllBrowsers(bool force_close) {
     if (browser_map_.empty()){
         return;
     }
-    
-    for (auto& it : browser_map_){
-        it.second.browser->GetHost()->CloseBrowser(force_close);
+
+    // Move out before closing so a synchronous OnBeforeClose cannot invalidate
+    // iteration over browser_map_.
+    auto browsers = std::move(browser_map_);
+    browser_map_.clear();
+    for (auto& it : browsers){
+        if (it.second.browser && it.second.browser->GetHost()) {
+            it.second.browser->GetHost()->CloseBrowser(force_close);
+        }
         it.second.browser = nullptr;
     }
-    browser_map_.clear();
+}
+
+void WebviewHandler::setHostVisible(bool visible) {
+#ifndef OS_MAC
+    if (!CefCurrentlyOn(TID_UI)) {
+        CefPostTask(TID_UI, base::BindOnce(&WebviewHandler::setHostVisible, this, visible));
+        return;
+    }
+#endif
+    for (auto& kv : browser_map_) {
+        if (kv.second.browser && kv.second.browser->GetHost()) {
+            kv.second.browser->GetHost()->WasHidden(!visible);
+        }
+    }
 }
 
 void WebviewHandler::closeBrowser(int browserId)

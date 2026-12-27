@@ -152,4 +152,77 @@ void main() {
     );
     expect(closedId, 42);
   });
+
+  test('setVisible forwards boolean and swallows MissingPluginException', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      calls.add(call);
+      return null;
+    });
+
+    await WebviewManager().setVisible(false);
+    await WebviewManager().setVisible(true);
+    expect(
+      calls.where((c) => c.method == 'setVisible').map((c) => c.arguments).toList(),
+      <Object?>[false, true],
+    );
+
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      throw MissingPluginException('unsupported');
+    });
+    await expectLater(WebviewManager().setVisible(false), completes);
+  });
+
+  test('quit resets state and allows repeatable initialize cycles', () async {
+    TestDefaultBinaryMessengerBinding.instance.defaultBinaryMessenger
+        .setMockMethodCallHandler(channel, (MethodCall call) async {
+      calls.add(call);
+      return null;
+    });
+
+    final manager = WebviewManager();
+    await manager.initialize(rootCachePath: '/tmp/cef-cycle');
+    expect(manager.value, isTrue);
+
+    await manager.quit();
+    expect(manager.value, isFalse);
+    expect(calls.where((c) => c.method == 'quit').length, 1);
+
+    // Calling quit again while already stopped is a safe no-op.
+    await manager.quit();
+    expect(calls.where((c) => c.method == 'quit').length, 1);
+
+    // Subsequent initialize works cleanly.
+    await manager.initialize(rootCachePath: '/tmp/cef-cycle');
+    expect(manager.value, isTrue);
+    expect(calls.where((c) => c.method == 'init').length, 2);
+  });
+
+  test('onHostExited clears webviews, resets value, and invokes callback', () async {
+    int? observedCode;
+    bool? observedUnexpected;
+    final manager = WebviewManager();
+    manager.onHostExited = (int code, bool unexpected) {
+      observedCode = code;
+      observedUnexpected = unexpected;
+    };
+    addTearDown(() {
+      manager.onHostExited = null;
+    });
+
+    await manager.initialize();
+    expect(manager.value, isTrue);
+
+    await manager.methodCallhandler(
+      const MethodCall('onHostExited', <String, Object>{
+        'code': 3221225477,
+        'unexpected': true,
+      }),
+    );
+
+    expect(manager.value, isFalse);
+    expect(observedCode, 3221225477);
+    expect(observedUnexpected, isTrue);
+  });
 }

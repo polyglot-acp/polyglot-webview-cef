@@ -161,6 +161,11 @@ public:
     // Request that all existing browser windows close.
     void CloseAllBrowsers(bool force_close);
 
+    // Notify all browsers whether the host viewport is visible so Chromium
+    // suspends/resumes compositing when hidden.
+    void setHostVisible(bool visible);
+    size_t browserCount() const { return browser_map_.size(); }
+
     void closeBrowser(int browserId);
     void createBrowser(std::string url, std::function<void(int)> callback);
 

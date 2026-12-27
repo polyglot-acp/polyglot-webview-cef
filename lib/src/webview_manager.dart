@@ -38,6 +38,12 @@ class WebviewManager extends ValueNotifier<bool> {
   /// closes natively.
   void Function(int browserId)? onBrowserClosed;
 
+  /// Invoked when the out-of-process CEF host terminates unexpectedly (crash or
+  /// external termination). All active webview state is cleared and [value] is
+  /// reset to `false` before this callback runs so embedders can re-initialize
+  /// cleanly on demand.
+  void Function(int exitCode, bool unexpected)? onHostExited;
+
   get ready => _creatingCompleter.future;
 
   /// Returns true if the platform has native key event handling (e.g., GTK on desktop Linux).
@@ -239,6 +245,16 @@ class WebviewManager extends ValueNotifier<bool> {
         _injectUserScripts.remove(browserId);
         onBrowserClosed?.call(browserId);
         return;
+      case 'onHostExited':
+        final int exitCode = (call.arguments['code'] as num?)?.toInt() ?? -1;
+        final bool unexpected = call.arguments['unexpected'] as bool? ?? true;
+        _webViews.clear();
+        _tempWebViews.clear();
+        _injectUserScripts.clear();
+        _tempInjectUserScripts.clear();
+        value = false;
+        onHostExited?.call(exitCode, unexpected);
+        return;
       case 'onPopupRequested':
         int browserId = call.arguments['browserId'] as int;
         String url = call.arguments['url'] as String;
@@ -284,9 +300,29 @@ class WebviewManager extends ValueNotifier<bool> {
     return pluginChannel.invokeMethod('visitUrlCookies', [domain, isHttpOnly]);
   }
 
+  /// Notifies the native CEF host whether the browser viewport is visible.
+  /// When `false`, the host pauses its VSync driver and calls `WasHidden(true)`
+  /// on all browsers so hidden panels consume 0% background VBlank wakeups.
+  Future<void> setVisible(bool visible) async {
+    try {
+      await pluginChannel.invokeMethod('setVisible', visible);
+    } on MissingPluginException {
+      // Safe no-op on platforms or tests that do not implement setVisible.
+    }
+  }
+
   Future<void> quit() async {
-    //only call this method when you want to quit the app
-    assert(value);
-    return pluginChannel.invokeMethod('quit');
+    if (!value) {
+      return;
+    }
+    try {
+      await pluginChannel.invokeMethod('quit');
+    } finally {
+      _webViews.clear();
+      _tempWebViews.clear();
+      _injectUserScripts.clear();
+      _tempInjectUserScripts.clear();
+      value = false;
+    }
   }
 }
