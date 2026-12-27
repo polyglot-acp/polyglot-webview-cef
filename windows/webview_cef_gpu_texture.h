@@ -41,15 +41,14 @@ class RemoteGpuTextureRenderer {
 
   // Duplicates |child_nt_handle| from |child_process|, opens it once via
   // OpenSharedResource1, immediately closes the duplicated local handle, and
-  // caches the opened ID3D11Texture2D in ring_[slot_index].
+  // caches the opened ID3D11Texture2D + IDXGIKeyedMutex in ring_[slot_index].
   bool registerSharedSurface(HANDLE child_process, uint32_t slot_index,
-                             uint32_t width, uint32_t height,
-                             DXGI_FORMAT format, uint64_t child_nt_handle);
+                             uint64_t child_nt_handle);
 
-  // GPU-copies ring_[slot_index] into the ANGLE bridge texture, flushes, and
-  // marks the external Flutter texture frame available.
-  void onFrameReady(uint32_t slot_index, uint32_t width, uint32_t height,
-                    uint32_t format);
+  // Acquires the slot's IDXGIKeyedMutex, GPU-copies ring_[slot_index] into the
+  // ANGLE bridge texture, flushes, releases the mutex, and marks the external
+  // Flutter texture frame available.
+  void onFrameReady(uint32_t slot_index);
 
   // Software fallback frame delivery (BGRA bytes).
   void onSoftwareFrame(const uint8_t* bgra, uint32_t width, uint32_t height);
@@ -80,6 +79,7 @@ class RemoteGpuTextureRenderer {
   Microsoft::WRL::ComPtr<ID3D11Device1> device_;
   Microsoft::WRL::ComPtr<ID3D11DeviceContext> context_;
   Microsoft::WRL::ComPtr<ID3D11Texture2D> ring_[kRingSize];
+  Microsoft::WRL::ComPtr<IDXGIKeyedMutex> ring_mutex_[kRingSize];
   Microsoft::WRL::ComPtr<ID3D11Texture2D> bridge_tex_;
   HANDLE bridge_shared_handle_ = nullptr;
 

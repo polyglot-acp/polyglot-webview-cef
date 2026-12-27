@@ -42,8 +42,10 @@ namespace webview_cef {
         // Propagate host visibility to all live browsers (WasHidden(!visible)).
         void setHostVisible(bool visible);
         // Close all live browsers and release their renderer slots.
-        void closeAllBrowsers(bool force_close = true);
-        size_t liveBrowserCount() const;
+        // If |on_all_closed| is provided, it runs on CEF's UI thread once all
+        // browsers have finished OnBeforeClose (immediately if 0 are live).
+        void closeAllBrowsers(bool force_close = true,
+                              std::function<void()> on_all_closed = nullptr);
         // IME state of the currently focused browser (see WebviewTexture). The
         // macOS key router uses these to send text/composition keys to the OS
         // IME and navigation/control keys to CEF. Per-browser, so one webview's

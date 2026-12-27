@@ -227,7 +227,7 @@ if [ "${BUILD_TYPE}" != "Debug" ]; then
 fi
 clang++ -std=c++20 -stdlib=libc++ -mmacosx-version-min=12.0 -w \
   "${arch_flags[@]}" \
-  "${helper_flags[@]}" \
+  ${helper_flags[@]+"${helper_flags[@]}"} \
   -I "${DEST}" -I "${REPO_ROOT}/common" \
   "${MACOS_DIR}/helper/cef_helper_main.mm" \
   "${DEST}/libcef_dll_wrapper.a" \

@@ -73,9 +73,6 @@ endif()
 set_target_properties(${PLUGIN_NAME} PROPERTIES
   CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(${PLUGIN_NAME} PRIVATE FLUTTER_PLUGIN_IMPL NOMINMAX)
-if(WEBVIEW_CEF_GPU_TEXTURE)
-  target_compile_definitions(${PLUGIN_NAME} PRIVATE WEBVIEW_CEF_GPU_TEXTURE)
-endif()
 
 target_include_directories(${PLUGIN_NAME} INTERFACE
   "${CMAKE_CURRENT_SOURCE_DIR}/include")
@@ -85,6 +82,8 @@ target_include_directories(${PLUGIN_NAME} PRIVATE
 target_link_libraries(${PLUGIN_NAME} PRIVATE
   flutter
   flutter_wrapper_plugin
+  advapi32
+  bcrypt
   d3d11
   dxgi
   imm32
@@ -141,9 +140,26 @@ target_link_libraries(${HOST_NAME} PRIVATE
   libcef_lib
   libcef_dll_wrapper
   d3d11
-  dxgi
-  imm32
-  comctl32)
+  dxgi)
+
+# Optional native IPC protocol contract test binary (opt-in; not built by
+# Flutter consumer apps unless WEBVIEW_CEF_BUILD_TESTS=ON).
+option(WEBVIEW_CEF_BUILD_TESTS "Build native Windows IPC protocol tests" OFF)
+if(WEBVIEW_CEF_BUILD_TESTS)
+  add_executable(cef_ipc_protocol_test
+    "test/cef_ipc_protocol_test.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../common/cef_ipc_protocol.h"
+    "${CMAKE_CURRENT_LIST_DIR}/../common/webview_value.cc"
+    "${CMAKE_CURRENT_LIST_DIR}/../common/webview_value.h"
+  )
+  target_compile_features(cef_ipc_protocol_test PRIVATE cxx_std_17)
+  target_include_directories(cef_ipc_protocol_test PRIVATE
+    "${CMAKE_CURRENT_SOURCE_DIR}/../common")
+  if(MSVC)
+    target_compile_options(cef_ipc_protocol_test PRIVATE /W4 /WX /utf-8)
+    target_compile_definitions(cef_ipc_protocol_test PRIVATE _HAS_EXCEPTIONS=0 NOMINMAX)
+  endif()
+endif()
 
 # Ensure webview_cef_host.exe is built before installation bundles it
 # (build-order dependency only; zero link dependency).

@@ -35,6 +35,7 @@ enum class Opcode : uint8_t {
   HostVisibility = 0x08,
   Shutdown = 0x09,
   SoftwareFrame = 0x0A,
+  SurfaceAck = 0x0B,
 };
 
 // IME action values for Opcode::ImeEvent.
@@ -44,7 +45,6 @@ inline constexpr uint8_t kImeActionFinishComposition = 2;
 
 // CEF-compatible key event type constants (verified via static_assert in host).
 inline constexpr uint32_t kKeyEventRawKeyDown = 0;
-inline constexpr uint32_t kKeyEventKeyDown = 1;
 inline constexpr uint32_t kKeyEventKeyUp = 2;
 inline constexpr uint32_t kKeyEventChar = 3;
 
@@ -54,10 +54,6 @@ inline constexpr uint32_t kEventFlagCapsLockOn = 1u << 0;
 inline constexpr uint32_t kEventFlagShiftDown = 1u << 1;
 inline constexpr uint32_t kEventFlagControlDown = 1u << 2;
 inline constexpr uint32_t kEventFlagAltDown = 1u << 3;
-inline constexpr uint32_t kEventFlagLeftMouseButton = 1u << 4;
-inline constexpr uint32_t kEventFlagMiddleMouseButton = 1u << 5;
-inline constexpr uint32_t kEventFlagRightMouseButton = 1u << 6;
-inline constexpr uint32_t kEventFlagCommandDown = 1u << 7;
 inline constexpr uint32_t kEventFlagNumLockOn = 1u << 8;
 inline constexpr uint32_t kEventFlagIsKeyPad = 1u << 9;
 inline constexpr uint32_t kEventFlagIsLeft = 1u << 10;
@@ -237,12 +233,6 @@ class ByteReader {
     if (!readU32(len)) return false;
     if (remaining() < len) return false;
     out.assign(reinterpret_cast<const char*>(data_ + pos_), len);
-    pos_ += len;
-    return true;
-  }
-
-  bool skip(size_t len) {
-    if (remaining() < len) return false;
     pos_ += len;
     return true;
   }
@@ -530,18 +520,17 @@ struct ImeEventMsg {
 struct SurfaceRegisterMsg {
   int32_t browserId = 0;
   uint32_t slotIndex = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint32_t dxgiFormat = 0;
   uint64_t childNtHandle = 0;
 };
 
 struct FrameReadyMsg {
   int32_t browserId = 0;
   uint32_t slotIndex = 0;
-  uint32_t width = 0;
-  uint32_t height = 0;
-  uint32_t format = 0;
+};
+
+struct SurfaceAckMsg {
+  int32_t browserId = 0;
+  uint64_t childNtHandle = 0;
 };
 
 struct HostVisibilityMsg {
@@ -550,8 +539,12 @@ struct HostVisibilityMsg {
 
 // Wraps |payload| with the 5-byte little-endian frame header:
 // [uint32 payloadLen][uint8 opcode][payload bytes].
+// Returns an empty vector if |payload_len| exceeds kMaxPayloadBytes.
 inline std::vector<uint8_t> BuildFrame(Opcode opcode, const uint8_t* payload,
                                        size_t payload_len) {
+  if (payload_len > kMaxPayloadBytes) {
+    return {};
+  }
   ByteWriter w(kFrameHeaderBytes + payload_len);
   w.writeU32(static_cast<uint32_t>(payload_len));
   w.writeU8(static_cast<uint8_t>(opcode));
@@ -572,7 +565,9 @@ inline std::vector<uint8_t> EncodeMethodCall(uint32_t req_id,
   ByteWriter w;
   w.writeU32(req_id);
   w.writeString(method);
-  SerializeWValue(w, args);
+  if (!SerializeWValue(w, args)) {
+    return {};
+  }
   return BuildFrame(Opcode::MethodCall, w.bytes());
 }
 
@@ -588,7 +583,9 @@ inline std::vector<uint8_t> EncodeMethodResult(uint32_t req_id, int32_t status,
   ByteWriter w;
   w.writeU32(req_id);
   w.writeI32(status);
-  SerializeWValue(w, value);
+  if (!SerializeWValue(w, value)) {
+    return {};
+  }
   return BuildFrame(Opcode::MethodResult, w.bytes());
 }
 
@@ -604,7 +601,9 @@ inline std::vector<uint8_t> EncodeEventInvoke(const std::string& method,
                                               WValue* args) {
   ByteWriter w;
   w.writeString(method);
-  SerializeWValue(w, args);
+  if (!SerializeWValue(w, args)) {
+    return {};
+  }
   return BuildFrame(Opcode::EventInvoke, w.bytes());
 }
 
@@ -651,12 +650,9 @@ inline bool DecodeImeEvent(const uint8_t* data, size_t len, ImeEventMsg& msg) {
 
 inline std::vector<uint8_t> EncodeSurfaceRegister(
     const SurfaceRegisterMsg& msg) {
-  ByteWriter w(28);
+  ByteWriter w(16);
   w.writeI32(msg.browserId);
   w.writeU32(msg.slotIndex);
-  w.writeU32(msg.width);
-  w.writeU32(msg.height);
-  w.writeU32(msg.dxgiFormat);
   w.writeU64(msg.childNtHandle);
   return BuildFrame(Opcode::SurfaceRegister, w.bytes());
 }
@@ -665,26 +661,33 @@ inline bool DecodeSurfaceRegister(const uint8_t* data, size_t len,
                                   SurfaceRegisterMsg& msg) {
   ByteReader r(data, len);
   return r.readI32(msg.browserId) && r.readU32(msg.slotIndex) &&
-         r.readU32(msg.width) && r.readU32(msg.height) &&
-         r.readU32(msg.dxgiFormat) && r.readU64(msg.childNtHandle);
+         r.readU64(msg.childNtHandle);
 }
 
 inline std::vector<uint8_t> EncodeFrameReady(const FrameReadyMsg& msg) {
-  ByteWriter w(20);
+  ByteWriter w(8);
   w.writeI32(msg.browserId);
   w.writeU32(msg.slotIndex);
-  w.writeU32(msg.width);
-  w.writeU32(msg.height);
-  w.writeU32(msg.format);
   return BuildFrame(Opcode::FrameReady, w.bytes());
 }
 
 inline bool DecodeFrameReady(const uint8_t* data, size_t len,
                              FrameReadyMsg& msg) {
   ByteReader r(data, len);
-  return r.readI32(msg.browserId) && r.readU32(msg.slotIndex) &&
-         r.readU32(msg.width) && r.readU32(msg.height) &&
-         r.readU32(msg.format);
+  return r.readI32(msg.browserId) && r.readU32(msg.slotIndex);
+}
+
+inline std::vector<uint8_t> EncodeSurfaceAck(const SurfaceAckMsg& msg) {
+  ByteWriter w(12);
+  w.writeI32(msg.browserId);
+  w.writeU64(msg.childNtHandle);
+  return BuildFrame(Opcode::SurfaceAck, w.bytes());
+}
+
+inline bool DecodeSurfaceAck(const uint8_t* data, size_t len,
+                             SurfaceAckMsg& msg) {
+  ByteReader r(data, len);
+  return r.readI32(msg.browserId) && r.readU64(msg.childNtHandle);
 }
 
 inline std::vector<uint8_t> EncodeHostVisibility(bool visible) {
@@ -706,13 +709,17 @@ inline std::vector<uint8_t> EncodeShutdown() {
 inline std::vector<uint8_t> EncodeSoftwareFrame(int32_t browser_id,
                                                 uint32_t width, uint32_t height,
                                                 const void* bgra_bytes) {
-  const size_t pixel_bytes = static_cast<size_t>(width) * height * 4u;
-  ByteWriter w(12 + pixel_bytes);
+  const uint64_t pixel_bytes =
+      static_cast<uint64_t>(width) * static_cast<uint64_t>(height) * 4u;
+  if (pixel_bytes > kMaxPayloadBytes - 12u) {
+    return {};
+  }
+  ByteWriter w(12u + static_cast<size_t>(pixel_bytes));
   w.writeI32(browser_id);
   w.writeU32(width);
   w.writeU32(height);
   if (pixel_bytes > 0 && bgra_bytes != nullptr) {
-    w.writeBytes(bgra_bytes, pixel_bytes);
+    w.writeBytes(bgra_bytes, static_cast<size_t>(pixel_bytes));
   }
   return BuildFrame(Opcode::SoftwareFrame, w.bytes());
 }

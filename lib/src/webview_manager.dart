@@ -42,7 +42,7 @@ class WebviewManager extends ValueNotifier<bool> {
   /// external termination). All active webview state is cleared and [value] is
   /// reset to `false` before this callback runs so embedders can re-initialize
   /// cleanly on demand.
-  void Function(int exitCode, bool unexpected)? onHostExited;
+  void Function(int exitCode)? onHostExited;
 
   get ready => _creatingCompleter.future;
 
@@ -139,11 +139,21 @@ class WebviewManager extends ValueNotifier<bool> {
   }
 
   void onBrowserCreated(int browserIndex, int browserId) {
-    _webViews[browserId] = _tempWebViews[browserIndex]!;
-    _injectUserScripts[browserId] = _tempInjectUserScripts[browserIndex];
+    final controller = _tempWebViews.remove(browserIndex);
+    final scripts = _tempInjectUserScripts.remove(browserIndex);
+    if (controller == null) {
+      return;
+    }
+    _webViews[browserId] = controller;
+    _injectUserScripts[browserId] = scripts;
+  }
 
-    _tempWebViews.remove(browserIndex);
-    _tempInjectUserScripts.remove(browserIndex);
+  void _clearRuntimeState() {
+    _webViews.clear();
+    _tempWebViews.clear();
+    _injectUserScripts.clear();
+    _tempInjectUserScripts.clear();
+    value = false;
   }
 
   Future<void> methodCallhandler(MethodCall call) async {
@@ -246,14 +256,9 @@ class WebviewManager extends ValueNotifier<bool> {
         onBrowserClosed?.call(browserId);
         return;
       case 'onHostExited':
-        final int exitCode = (call.arguments['code'] as num?)?.toInt() ?? -1;
-        final bool unexpected = call.arguments['unexpected'] as bool? ?? true;
-        _webViews.clear();
-        _tempWebViews.clear();
-        _injectUserScripts.clear();
-        _tempInjectUserScripts.clear();
-        value = false;
-        onHostExited?.call(exitCode, unexpected);
+        final int exitCode = (call.arguments['exitCode'] as num?)?.toInt() ?? -1;
+        _clearRuntimeState();
+        onHostExited?.call(exitCode);
         return;
       case 'onPopupRequested':
         int browserId = call.arguments['browserId'] as int;
@@ -318,11 +323,7 @@ class WebviewManager extends ValueNotifier<bool> {
     try {
       await pluginChannel.invokeMethod('quit');
     } finally {
-      _webViews.clear();
-      _tempWebViews.clear();
-      _injectUserScripts.clear();
-      _tempInjectUserScripts.clear();
-      value = false;
+      _clearRuntimeState();
     }
   }
 }

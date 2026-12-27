@@ -7,8 +7,10 @@
 #include "webview_cef_keyevent.h"
 
 #include <windows.h>
+#include <bcrypt.h>
 #include <commctrl.h>
 #include <imm.h>
+#include <sddl.h>
 
 #include <flutter/method_channel.h>
 #include <flutter/plugin_registrar_windows.h>
@@ -38,8 +40,24 @@ std::unordered_map<HWND, WebviewCefPlugin*> g_hwndPlugins;
 // Tracks HWNDs whose active OS IME composition started while a CEF editable
 // node had focus (UI-thread only).
 std::unordered_set<HWND> g_cefNativeComposingHwnds;
-// Monotonic sequence number for unique Named Pipe names across restarts.
-std::atomic<uint64_t> g_pipeSeq{1};
+
+std::wstring GenerateRandomPipeToken() {
+  uint8_t bytes[16] = {};
+  const NTSTATUS status = BCryptGenRandom(
+      nullptr, bytes, static_cast<ULONG>(sizeof(bytes)),
+      BCRYPT_USE_SYSTEM_PREFERRED_RNG);
+  if (status < 0) {
+    return {};
+  }
+  static constexpr wchar_t kHex[] = L"0123456789abcdef";
+  std::wstring out;
+  out.reserve(32);
+  for (uint8_t b : bytes) {
+    out.push_back(kHex[(b >> 4) & 0x0Fu]);
+    out.push_back(kHex[b & 0x0Fu]);
+  }
+  return out;
+}
 
 std::string WideToUtf8(const std::wstring& wide) {
   if (wide.empty()) return {};
@@ -507,19 +525,37 @@ bool WebviewCefPlugin::EnsureHostStarted(std::string& error_out) {
     return false;
   }
 
-  const uint64_t seq = g_pipeSeq.fetch_add(1);
+  const std::wstring pipe_token = GenerateRandomPipeToken();
+  if (pipe_token.empty()) {
+    error_out = "BCryptGenRandom failed while generating IPC pipe name";
+    return false;
+  }
   const std::wstring pipe_name =
-      L"\\\\.\\pipe\\polyglot_webview_cef_" +
-      std::to_wstring(GetCurrentProcessId()) + L"_" + std::to_wstring(seq);
+      L"\\\\.\\pipe\\polyglot_webview_cef_" + pipe_token;
+
+  PSECURITY_DESCRIPTOR sd = nullptr;
+  if (!ConvertStringSecurityDescriptorToSecurityDescriptorW(
+          L"D:(A;;GA;;;OW)", SDDL_REVISION_1, &sd, nullptr)) {
+    error_out =
+        "ConvertStringSecurityDescriptorToSecurityDescriptorW failed (" +
+        std::to_string(GetLastError()) + ")";
+    return false;
+  }
+  SECURITY_ATTRIBUTES sa = {};
+  sa.nLength = sizeof(sa);
+  sa.lpSecurityDescriptor = sd;
+  sa.bInheritHandle = FALSE;
 
   HANDLE h_pipe = CreateNamedPipeW(
       pipe_name.c_str(),
       PIPE_ACCESS_DUPLEX | FILE_FLAG_OVERLAPPED | FILE_FLAG_FIRST_PIPE_INSTANCE,
-      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT, 1, 65536, 65536, 0,
-      nullptr);
+      PIPE_TYPE_BYTE | PIPE_READMODE_BYTE | PIPE_WAIT |
+          PIPE_REJECT_REMOTE_CLIENTS,
+      1, 65536, 65536, 0, &sa);
+  const DWORD pipe_err = GetLastError();
+  LocalFree(sd);
   if (h_pipe == INVALID_HANDLE_VALUE) {
-    error_out = "CreateNamedPipeW failed (" + std::to_string(GetLastError()) +
-                ")";
+    error_out = "CreateNamedPipeW failed (" + std::to_string(pipe_err) + ")";
     return false;
   }
 
@@ -616,6 +652,17 @@ bool WebviewCefPlugin::EnsureHostStarted(std::string& error_out) {
   }
   CloseHandle(connect_event);
 
+  ULONG client_pid = 0;
+  if (!GetNamedPipeClientProcessId(h_pipe, &client_pid) ||
+      client_pid != pi.dwProcessId) {
+    CloseHandle(h_pipe);
+    TerminateProcess(pi.hProcess, 1);
+    CloseHandle(pi.hProcess);
+    if (h_job != nullptr) CloseHandle(h_job);
+    error_out = "Named pipe client PID mismatch or verification failed";
+    return false;
+  }
+
   if (!pipe_.Attach(h_pipe)) {
     TerminateProcess(pi.hProcess, 1);
     CloseHandle(pi.hProcess);
@@ -647,7 +694,6 @@ void WebviewCefPlugin::ShutdownHostSync() {
   std::lock_guard<std::mutex> lifecycle_lock(lifecycle_mutex_);
 
   HANDLE child = nullptr;
-  HANDLE job = nullptr;
   bool was_running = false;
   {
     std::lock_guard<std::mutex> state_lock(state_mutex_);
@@ -655,7 +701,6 @@ void WebviewCefPlugin::ShutdownHostSync() {
     intentional_shutdown_ = true;
     host_running_ = false;
     child = h_child_process_;
-    job = h_job_;
   }
 
   if (was_running) {
@@ -688,7 +733,6 @@ void WebviewCefPlugin::ShutdownHostSync() {
     }
     intentional_shutdown_ = false;
   }
-  (void)job;
 
   ClearAllTexturesAndFocus();
   FailAllPendingCalls("host_shutdown", "CEF host shut down");
@@ -822,10 +866,16 @@ void WebviewCefPlugin::ReaderThreadProc(HANDLE child_process) {
           }
         }
         if (renderer) {
-          renderer->registerSharedSurface(
-              child_process, msg.slotIndex, msg.width, msg.height,
-              static_cast<DXGI_FORMAT>(msg.dxgiFormat), msg.childNtHandle);
+          renderer->registerSharedSurface(child_process, msg.slotIndex,
+                                          msg.childNtHandle);
         }
+        // Always ack after DuplicateHandle completes (even if
+        // OpenSharedResource1 failed or the browser already closed) so the
+        // host releases its NT handle without leaking or racing.
+        ipc::SurfaceAckMsg ack;
+        ack.browserId = msg.browserId;
+        ack.childNtHandle = msg.childNtHandle;
+        pipe_.WriteFrame(ipc::EncodeSurfaceAck(ack));
         break;
       }
 
@@ -843,8 +893,7 @@ void WebviewCefPlugin::ReaderThreadProc(HANDLE child_process) {
           }
         }
         if (renderer) {
-          renderer->onFrameReady(msg.slotIndex, msg.width, msg.height,
-                                 msg.format);
+          renderer->onFrameReady(msg.slotIndex);
         }
         break;
       }
@@ -898,10 +947,8 @@ void WebviewCefPlugin::ReaderThreadProc(HANDLE child_process) {
                         "CEF host process exited unexpectedly");
 
     flutter::EncodableMap event_args;
-    event_args[flutter::EncodableValue("code")] =
+    event_args[flutter::EncodableValue("exitCode")] =
         flutter::EncodableValue(static_cast<int64_t>(exit_code));
-    event_args[flutter::EncodableValue("unexpected")] =
-        flutter::EncodableValue(true);
 
     PostToUiThread([this, event_args = std::move(event_args)]() {
       if (m_channel) {
@@ -1016,6 +1063,10 @@ void WebviewCefPlugin::HandleMethodCall(
   auto frame = ipc::EncodeMethodCall(req_id, method, w_args);
   if (w_args != nullptr) {
     webview_value_unref(w_args);
+  }
+  if (frame.empty()) {
+    result->Error("ipc_encode_failed", "Failed to encode IPC request");
+    return;
   }
 
   {

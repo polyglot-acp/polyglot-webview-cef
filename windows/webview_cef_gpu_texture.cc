@@ -110,6 +110,7 @@ void RemoteGpuTextureRenderer::RegisterWithSelf(
 
 RemoteGpuTextureRenderer::~RemoteGpuTextureRenderer() {
   for (uint32_t i = 0; i < kRingSize; ++i) {
+    ring_mutex_[i].Reset();
     ring_[i].Reset();
   }
   bridge_tex_.Reset();
@@ -129,6 +130,7 @@ void RemoteGpuTextureRenderer::unregister() {
     holder = reg_holder_;
     reg_holder_ = nullptr;
     for (uint32_t i = 0; i < kRingSize; ++i) {
+      ring_mutex_[i].Reset();
       ring_[i].Reset();
     }
     bridge_tex_.Reset();
@@ -208,9 +210,6 @@ bool RemoteGpuTextureRenderer::EnsureBridgeTextureLocked(UINT width,
 
 bool RemoteGpuTextureRenderer::registerSharedSurface(HANDLE child_process,
                                                      uint32_t slot_index,
-                                                     uint32_t /*width*/,
-                                                     uint32_t /*height*/,
-                                                     DXGI_FORMAT /*format*/,
                                                      uint64_t child_nt_handle) {
   if (!use_gpu_surface_ || !device_ || child_process == nullptr ||
       slot_index >= kRingSize || child_nt_handle == 0) {
@@ -247,18 +246,27 @@ bool RemoteGpuTextureRenderer::registerSharedSurface(HANDLE child_process,
     return false;
   }
 
+  ComPtr<IDXGIKeyedMutex> keyed_mutex;
+  const HRESULT km_hr = opened.As(&keyed_mutex);
+  if (FAILED(km_hr) || !keyed_mutex) {
+    if (!open_error_logged_) {
+      open_error_logged_ = true;
+      std::cerr << "webview_cef: QueryInterface(IDXGIKeyedMutex) failed (0x"
+                << std::hex << km_hr << ")." << std::endl;
+    }
+    return false;
+  }
+
   std::lock_guard<std::mutex> lock(mutex_);
   if (unregistered_) {
     return false;
   }
   ring_[slot_index] = std::move(opened);
+  ring_mutex_[slot_index] = std::move(keyed_mutex);
   return true;
 }
 
-void RemoteGpuTextureRenderer::onFrameReady(uint32_t slot_index,
-                                            uint32_t /*width*/,
-                                            uint32_t /*height*/,
-                                            uint32_t /*format*/) {
+void RemoteGpuTextureRenderer::onFrameReady(uint32_t slot_index) {
   if (slot_index >= kRingSize) return;
   bool should_notify = false;
   int64_t tid = 0;
@@ -266,20 +274,24 @@ void RemoteGpuTextureRenderer::onFrameReady(uint32_t slot_index,
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (unregistered_ || !use_gpu_surface_ || !device_ || !context_ ||
-        !ring_[slot_index]) {
+        !ring_[slot_index] || !ring_mutex_[slot_index]) {
+      return;
+    }
+    const HRESULT acq_hr = ring_mutex_[slot_index]->AcquireSync(0, 16);
+    if (acq_hr != S_OK) {
       return;
     }
     D3D11_TEXTURE2D_DESC src_desc = {};
     ring_[slot_index]->GetDesc(&src_desc);
-    if (!EnsureBridgeTextureLocked(src_desc.Width, src_desc.Height,
-                                   src_desc.Format)) {
-      return;
+    if (EnsureBridgeTextureLocked(src_desc.Width, src_desc.Height,
+                                  src_desc.Format)) {
+      context_->CopyResource(bridge_tex_.Get(), ring_[slot_index].Get());
+      context_->Flush();
+      should_notify = (registrar_ != nullptr && texture_id_ != 0);
+      tid = texture_id_;
+      registrar = registrar_;
     }
-    context_->CopyResource(bridge_tex_.Get(), ring_[slot_index].Get());
-    context_->Flush();
-    should_notify = (registrar_ != nullptr && texture_id_ != 0);
-    tid = texture_id_;
-    registrar = registrar_;
+    ring_mutex_[slot_index]->ReleaseSync(0);
   }
   if (should_notify) {
     FlutterDesktopTextureRegistrarMarkExternalTextureFrameAvailable(registrar,

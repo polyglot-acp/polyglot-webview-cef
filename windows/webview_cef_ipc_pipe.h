@@ -81,7 +81,7 @@ class WinNamedPipeTransport {
   }
 
   bool WriteFrame(const std::vector<uint8_t>& frame) {
-    if (frame.empty()) return true;
+    if (frame.empty()) return false;
     std::lock_guard<std::mutex> lock(write_mutex_);
     if (pipe_ == INVALID_HANDLE_VALUE ||
         cancelled_.load(std::memory_order_acquire)) {

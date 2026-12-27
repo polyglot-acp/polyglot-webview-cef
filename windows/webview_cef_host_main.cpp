@@ -40,7 +40,6 @@ namespace ipc = webview_cef::ipc;
 
 // Compile-time Contract SoT check: IPC key constants must match CEF headers.
 static_assert(ipc::kKeyEventRawKeyDown == KEYEVENT_RAWKEYDOWN);
-static_assert(ipc::kKeyEventKeyDown == KEYEVENT_KEYDOWN);
 static_assert(ipc::kKeyEventKeyUp == KEYEVENT_KEYUP);
 static_assert(ipc::kKeyEventChar == KEYEVENT_CHAR);
 static_assert(ipc::kEventFlagNone == EVENTFLAG_NONE);
@@ -48,10 +47,6 @@ static_assert(ipc::kEventFlagCapsLockOn == EVENTFLAG_CAPS_LOCK_ON);
 static_assert(ipc::kEventFlagShiftDown == EVENTFLAG_SHIFT_DOWN);
 static_assert(ipc::kEventFlagControlDown == EVENTFLAG_CONTROL_DOWN);
 static_assert(ipc::kEventFlagAltDown == EVENTFLAG_ALT_DOWN);
-static_assert(ipc::kEventFlagLeftMouseButton == EVENTFLAG_LEFT_MOUSE_BUTTON);
-static_assert(ipc::kEventFlagMiddleMouseButton == EVENTFLAG_MIDDLE_MOUSE_BUTTON);
-static_assert(ipc::kEventFlagRightMouseButton == EVENTFLAG_RIGHT_MOUSE_BUTTON);
-static_assert(ipc::kEventFlagCommandDown == EVENTFLAG_COMMAND_DOWN);
 static_assert(ipc::kEventFlagNumLockOn == EVENTFLAG_NUM_LOCK_ON);
 static_assert(ipc::kEventFlagIsKeyPad == EVENTFLAG_IS_KEY_PAD);
 static_assert(ipc::kEventFlagIsLeft == EVENTFLAG_IS_LEFT);
@@ -168,10 +163,47 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
     textureId = slot_id;
   }
 
-  ~HostGpuTexture() override { ReleaseRing(); }
+  ~HostGpuTexture() override {
+    ReleaseRingTextures();
+    ClosePendingHandles();
+  }
 
-  void onAcceleratedFrame(const void* sharedHandle, int width, int height,
-                          int format) override {
+  // Closes a previously registered NT handle once the parent plugin sends
+  // Opcode::SurfaceAck confirming DuplicateHandle has finished.
+  bool AcknowledgeHandle(uint64_t raw_handle) {
+    const HANDLE target =
+        reinterpret_cast<HANDLE>(static_cast<uintptr_t>(raw_handle));
+    if (target == nullptr) return false;
+    HANDLE to_close = nullptr;
+    {
+      std::lock_guard<std::mutex> lock(handles_mutex_);
+      auto it =
+          std::find(pending_handles_.begin(), pending_handles_.end(), target);
+      if (it == pending_handles_.end()) {
+        return false;
+      }
+      to_close = *it;
+      pending_handles_.erase(it);
+    }
+    CloseHandle(to_close);
+    return true;
+  }
+
+  void ClosePendingHandles() {
+    std::vector<HANDLE> to_close;
+    {
+      std::lock_guard<std::mutex> lock(handles_mutex_);
+      to_close.swap(pending_handles_);
+    }
+    for (HANDLE h : to_close) {
+      if (h != nullptr) {
+        CloseHandle(h);
+      }
+    }
+  }
+
+  void onAcceleratedFrame(const void* sharedHandle, int /*width*/,
+                          int /*height*/, int /*format*/) override {
     if (sharedHandle == nullptr || pipe_ == nullptr || !pipe_->IsOpen() ||
         browserId <= 0) {
       return;
@@ -214,15 +246,20 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
     const uint32_t slot = next_slot_;
     next_slot_ = (next_slot_ + 1u) % kRingSize;
 
+    if (!ring_mutex_[slot]) {
+      return;
+    }
+    const HRESULT acq_hr = ring_mutex_[slot]->AcquireSync(0, 16);
+    if (acq_hr != S_OK) {
+      return;
+    }
     ctx->CopyResource(ring_tex_[slot].Get(), cef_tex.Get());
     ctx->Flush();
+    ring_mutex_[slot]->ReleaseSync(0);
 
     ipc::FrameReadyMsg msg;
     msg.browserId = static_cast<int32_t>(browserId);
     msg.slotIndex = slot;
-    msg.width = src_desc.Width;
-    msg.height = src_desc.Height;
-    msg.format = static_cast<uint32_t>(format);
     pipe_->WriteFrame(ipc::EncodeFrameReady(msg));
   }
 
@@ -231,19 +268,19 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
         !pipe_->IsOpen() || browserId <= 0) {
       return;
     }
-    pipe_->WriteFrame(ipc::EncodeSoftwareFrame(
+    auto frame = ipc::EncodeSoftwareFrame(
         static_cast<int32_t>(browserId), static_cast<uint32_t>(width),
-        static_cast<uint32_t>(height), buffer));
+        static_cast<uint32_t>(height), buffer);
+    if (!frame.empty()) {
+      pipe_->WriteFrame(frame);
+    }
   }
 
  private:
-  void ReleaseRing() {
+  void ReleaseRingTextures() {
     for (uint32_t i = 0; i < kRingSize; ++i) {
+      ring_mutex_[i].Reset();
       ring_tex_[i].Reset();
-      if (nt_handle_[i] != nullptr) {
-        CloseHandle(nt_handle_[i]);
-        nt_handle_[i] = nullptr;
-      }
     }
     width_ = 0;
     height_ = 0;
@@ -252,11 +289,14 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
 
   bool EnsureRingLocked(ID3D11Device1* dev, UINT width, UINT height,
                         DXGI_FORMAT format) {
-    if (ring_tex_[0] && ring_tex_[1] && width_ == width && height_ == height &&
-        format_ == format) {
+    if (ring_tex_[0] && ring_tex_[1] && ring_mutex_[0] && ring_mutex_[1] &&
+        width_ == width && height_ == height && format_ == format) {
       return true;
     }
-    ReleaseRing();
+    // Release old COM texture refs only; previously sent NT handles stay alive
+    // in pending_handles_ until the parent acknowledges DuplicateHandle via
+    // Opcode::SurfaceAck (or ~HostGpuTexture runs).
+    ReleaseRingTextures();
 
     D3D11_TEXTURE2D_DESC desc = {};
     desc.Width = width;
@@ -267,8 +307,19 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
     desc.SampleDesc.Count = 1;
     desc.Usage = D3D11_USAGE_DEFAULT;
     desc.BindFlags = D3D11_BIND_SHADER_RESOURCE | D3D11_BIND_RENDER_TARGET;
-    desc.MiscFlags =
-        D3D11_RESOURCE_MISC_SHARED | D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+    desc.MiscFlags = D3D11_RESOURCE_MISC_SHARED_KEYEDMUTEX |
+                     D3D11_RESOURCE_MISC_SHARED_NTHANDLE;
+
+    HANDLE new_handles[kRingSize] = {nullptr, nullptr};
+    auto cleanup_new_handles = [&]() {
+      for (uint32_t j = 0; j < kRingSize; ++j) {
+        if (new_handles[j] != nullptr) {
+          CloseHandle(new_handles[j]);
+          new_handles[j] = nullptr;
+        }
+      }
+      ReleaseRingTextures();
+    };
 
     for (uint32_t i = 0; i < kRingSize; ++i) {
       HRESULT hr = dev->CreateTexture2D(&desc, nullptr, &ring_tex_[i]);
@@ -278,7 +329,17 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
           std::cerr << "webview_cef_host: CreateTexture2D ring slot " << i
                     << " failed (0x" << std::hex << hr << ")" << std::endl;
         }
-        ReleaseRing();
+        cleanup_new_handles();
+        return false;
+      }
+      hr = ring_tex_[i].As(&ring_mutex_[i]);
+      if (FAILED(hr) || !ring_mutex_[i]) {
+        if (!ring_error_logged_) {
+          ring_error_logged_ = true;
+          std::cerr << "webview_cef_host: QueryInterface(IDXGIKeyedMutex) slot "
+                    << i << " failed (0x" << std::hex << hr << ")" << std::endl;
+        }
+        cleanup_new_handles();
         return false;
       }
       ComPtr<IDXGIResource1> dxgi_res;
@@ -286,15 +347,15 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
       if (SUCCEEDED(hr) && dxgi_res) {
         hr = dxgi_res->CreateSharedHandle(
             nullptr, DXGI_SHARED_RESOURCE_READ | DXGI_SHARED_RESOURCE_WRITE,
-            nullptr, &nt_handle_[i]);
+            nullptr, &new_handles[i]);
       }
-      if (FAILED(hr) || nt_handle_[i] == nullptr) {
+      if (FAILED(hr) || new_handles[i] == nullptr) {
         if (!ring_error_logged_) {
           ring_error_logged_ = true;
           std::cerr << "webview_cef_host: CreateSharedHandle slot " << i
                     << " failed (0x" << std::hex << hr << ")" << std::endl;
         }
-        ReleaseRing();
+        cleanup_new_handles();
         return false;
       }
     }
@@ -303,15 +364,19 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
     height_ = height;
     format_ = format;
 
+    {
+      std::lock_guard<std::mutex> lock(handles_mutex_);
+      for (uint32_t i = 0; i < kRingSize; ++i) {
+        pending_handles_.push_back(new_handles[i]);
+      }
+    }
+
     for (uint32_t i = 0; i < kRingSize; ++i) {
       ipc::SurfaceRegisterMsg reg;
       reg.browserId = static_cast<int32_t>(browserId);
       reg.slotIndex = i;
-      reg.width = width;
-      reg.height = height;
-      reg.dxgiFormat = static_cast<uint32_t>(format);
       reg.childNtHandle =
-          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(nt_handle_[i]));
+          static_cast<uint64_t>(reinterpret_cast<uintptr_t>(new_handles[i]));
       pipe_->WriteFrame(ipc::EncodeSurfaceRegister(reg));
     }
     return true;
@@ -320,13 +385,69 @@ class HostGpuTexture : public webview_cef::WebviewTexture {
   HostD3D11Device* d3d_ = nullptr;
   ipc::WinNamedPipeTransport* pipe_ = nullptr;
   ComPtr<ID3D11Texture2D> ring_tex_[kRingSize];
-  HANDLE nt_handle_[kRingSize] = {nullptr, nullptr};
+  ComPtr<IDXGIKeyedMutex> ring_mutex_[kRingSize];
+  std::mutex handles_mutex_;
+  std::vector<HANDLE> pending_handles_;
   UINT width_ = 0;
   UINT height_ = 0;
   DXGI_FORMAT format_ = DXGI_FORMAT_UNKNOWN;
   uint32_t next_slot_ = 0;
   bool open_error_logged_ = false;
   bool ring_error_logged_ = false;
+};
+
+// Thread-safe weak registry routing Opcode::SurfaceAck from reader_thread to
+// the owning HostGpuTexture without extending texture lifetime.
+class HostTextureRegistry {
+ public:
+  void Register(const std::shared_ptr<HostGpuTexture>& tex) {
+    std::lock_guard<std::mutex> lock(mutex_);
+    textures_.erase(
+        std::remove_if(textures_.begin(), textures_.end(),
+                       [](const std::weak_ptr<HostGpuTexture>& wp) {
+                         return wp.expired();
+                       }),
+        textures_.end());
+    textures_.push_back(tex);
+  }
+
+  void AcknowledgeHandle(uint64_t raw_handle) {
+    std::vector<std::shared_ptr<HostGpuTexture>> live;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      auto it = textures_.begin();
+      while (it != textures_.end()) {
+        if (auto sp = it->lock()) {
+          live.push_back(std::move(sp));
+          ++it;
+        } else {
+          it = textures_.erase(it);
+        }
+      }
+    }
+    for (auto& tex : live) {
+      if (tex->AcknowledgeHandle(raw_handle)) {
+        return;
+      }
+    }
+  }
+
+  void ClearAndClosePending() {
+    std::vector<std::weak_ptr<HostGpuTexture>> snapshot;
+    {
+      std::lock_guard<std::mutex> lock(mutex_);
+      snapshot.swap(textures_);
+    }
+    for (auto& wp : snapshot) {
+      if (auto sp = wp.lock()) {
+        sp->ClosePendingHandles();
+      }
+    }
+  }
+
+ private:
+  std::mutex mutex_;
+  std::vector<std::weak_ptr<HostGpuTexture>> textures_;
 };
 
 // ---- Visibility-gated VSync driver -----------------------------------------
@@ -491,21 +612,28 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE /*prev*/,
   }
 
   HostD3D11Device d3d_device;
+  HostTextureRegistry texture_registry;
   VsyncState vsync;
   auto plugin = std::make_shared<webview_cef::WebviewPlugin>();
   std::atomic<int64_t> next_host_slot_id{1};
 
   plugin->setInvokeMethodFunc([&pipe](std::string method, WValue* arguments) {
     if (pipe.IsOpen()) {
-      pipe.WriteFrame(ipc::EncodeEventInvoke(method, arguments));
+      auto frame = ipc::EncodeEventInvoke(method, arguments);
+      if (!frame.empty()) {
+        pipe.WriteFrame(frame);
+      }
     }
   });
 
-  plugin->setCreateTextureFunc([&d3d_device, &pipe, &next_host_slot_id]() {
-    const int64_t slot_id = next_host_slot_id.fetch_add(1);
-    return std::static_pointer_cast<webview_cef::WebviewTexture>(
-        std::make_shared<HostGpuTexture>(&d3d_device, &pipe, slot_id));
-  });
+  plugin->setCreateTextureFunc(
+      [&d3d_device, &pipe, &next_host_slot_id, &texture_registry]() {
+        const int64_t slot_id = next_host_slot_id.fetch_add(1);
+        auto tex =
+            std::make_shared<HostGpuTexture>(&d3d_device, &pipe, slot_id);
+        texture_registry.Register(tex);
+        return std::static_pointer_cast<webview_cef::WebviewTexture>(tex);
+      });
 
   // Main thread task queue: CefInitialize() and CefShutdown() MUST run on the
   // same thread (this main thread) when multi_threaded_message_loop == true.
@@ -533,9 +661,17 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE /*prev*/,
   // Helper to send a MethodResult reply over the pipe.
   auto send_method_result = [&pipe](uint32_t req_id, int status,
                                     WValue* value) {
-    if (pipe.IsOpen()) {
-      pipe.WriteFrame(
-          ipc::EncodeMethodResult(req_id, static_cast<int32_t>(status), value));
+    if (!pipe.IsOpen()) return;
+    auto frame =
+        ipc::EncodeMethodResult(req_id, static_cast<int32_t>(status), value);
+    if (frame.empty()) {
+      WValue* err =
+          webview_value_new_string("IPC response serialization failed");
+      frame = ipc::EncodeMethodResult(req_id, -1, err);
+      webview_value_unref(err);
+    }
+    if (!frame.empty()) {
+      pipe.WriteFrame(frame);
     }
   };
 
@@ -568,28 +704,6 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE /*prev*/,
                     send_method_result(req_id, ret, resp);
                   });
             });
-          } else if (method == "quit") {
-            send_method_result(req_id, 1, nullptr);
-            request_shutdown();
-            return;
-          } else if (method == "setVisible") {
-            bool visible = true;
-            if (args &&
-                webview_value_get_type(args.get()) == Webview_Value_Type_Bool) {
-              visible = webview_value_get_bool(args.get());
-            }
-            vsync.SetVisible(visible);
-            if (webview_cef::isCefRuntimeInitialized()) {
-              CefPostTask(TID_UI, base::BindOnce(
-                                      [](std::shared_ptr<webview_cef::WebviewPlugin> p,
-                                         bool v) { p->setHostVisible(v); },
-                                      plugin, visible));
-            }
-            send_method_result(req_id, 1, nullptr);
-          } else if (method == "hasNativeKeySupport") {
-            WValue* ret_val = webview_value_new_bool(true);
-            send_method_result(req_id, 1, ret_val);
-            webview_value_unref(ret_val);
           } else {
             if (!webview_cef::isCefRuntimeInitialized()) {
               WValue* err = webview_value_new_string("CEF is not initialized");
@@ -610,6 +724,15 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE /*prev*/,
                       send_method_result(req_id, ret, resp);
                     }));
           }
+          break;
+        }
+
+        case ipc::Opcode::SurfaceAck: {
+          ipc::SurfaceAckMsg msg;
+          if (!ipc::DecodeSurfaceAck(payload.data(), payload.size(), msg)) {
+            continue;
+          }
+          texture_registry.AcknowledgeHandle(msg.childNtHandle);
           break;
         }
 
@@ -710,46 +833,60 @@ int APIENTRY wWinMain(_In_ HINSTANCE instance, _In_opt_ HINSTANCE /*prev*/,
     }
   }
 
-  // Graceful teardown sequence:
-  // 1. Stop VSync immediately so no new BeginFrames are posted.
-  vsync.Stop();
-
-  // 2. Close all browsers on CEF's UI thread and wait for the UI task to run.
-  if (webview_cef::isCefRuntimeInitialized()) {
-    HANDLE closed_event = CreateEventW(nullptr, TRUE, FALSE, nullptr);
-    if (closed_event) {
-      CefPostTask(TID_UI,
-                  base::BindOnce(
-                      [](std::shared_ptr<webview_cef::WebviewPlugin> p,
-                         HANDLE ev) {
-                        p->uninitCallback();
-                        p->closeAllBrowsers(true);
-                        SetEvent(ev);
-                      },
-                      plugin, closed_event));
-      WaitForSingleObject(closed_event, 1000);
-      CloseHandle(closed_event);
-    } else {
-      plugin->uninitCallback();
-      plugin->closeAllBrowsers(true);
-    }
-    // Give Chromium a brief window to flush browser close tasks before
-    // CefShutdown().
-    Sleep(50);
-  }
-
-  // 3. Release plugin + D3D11 textures before CefShutdown().
-  plugin.reset();
-  d3d_device.Reset();
-
-  // 4. Shut down CEF on the same main thread that ran CefInitialize().
-  webview_cef::stopCEF();
-
-  // 5. Unblock and join the IPC reader thread, then close the pipe.
+  // Graceful teardown sequence (ADR 0017 / R4):
+  // 1. Cancel IPC pipe and join reader_thread FIRST so no new tasks touch
+  //    plugin, vsync, texture_registry, or d3d_device during teardown.
   pipe.Cancel();
   if (reader_thread.joinable()) {
     reader_thread.join();
   }
+
+  // 2. Stop VSync so no new BeginFrames are posted.
+  vsync.Stop();
+
+  // 3. Close all browsers on CEF's UI thread and wait up to 1500 ms for every
+  //    live browser to complete OnBeforeClose (immediate if 0 browsers live).
+  //    Shared sync state avoids any dangling stack HANDLE if wait times out.
+  if (webview_cef::isCefRuntimeInitialized()) {
+    struct ShutdownSyncState {
+      std::mutex mutex;
+      std::condition_variable cv;
+      bool done = false;
+
+      void Signal() {
+        {
+          std::lock_guard<std::mutex> lock(mutex);
+          done = true;
+        }
+        cv.notify_all();
+      }
+    };
+    auto sync = std::make_shared<ShutdownSyncState>();
+    CefPostTask(TID_UI,
+                base::BindOnce(
+                    [](std::shared_ptr<webview_cef::WebviewPlugin> p,
+                       std::shared_ptr<ShutdownSyncState> s) {
+                      p->uninitCallback();
+                      p->closeAllBrowsers(true, [s]() { s->Signal(); });
+                    },
+                    plugin, sync));
+    {
+      std::unique_lock<std::mutex> lock(sync->mutex);
+      sync->cv.wait_for(lock, std::chrono::milliseconds(1500),
+                        [&]() { return sync->done; });
+    }
+  }
+
+  // 4. Release plugin + any remaining GPU textures/handles + D3D11 device
+  //    before CefShutdown().
+  plugin.reset();
+  texture_registry.ClearAndClosePending();
+  d3d_device.Reset();
+
+  // 5. Shut down CEF on the same main thread that ran CefInitialize().
+  webview_cef::stopCEF();
+
+  // 6. Close the IPC pipe.
   pipe.Close();
   return 0;
 }

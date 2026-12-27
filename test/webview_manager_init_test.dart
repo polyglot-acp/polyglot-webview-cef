@@ -201,11 +201,9 @@ void main() {
 
   test('onHostExited clears webviews, resets value, and invokes callback', () async {
     int? observedCode;
-    bool? observedUnexpected;
     final manager = WebviewManager();
-    manager.onHostExited = (int code, bool unexpected) {
-      observedCode = code;
-      observedUnexpected = unexpected;
+    manager.onHostExited = (int exitCode) {
+      observedCode = exitCode;
     };
     addTearDown(() {
       manager.onHostExited = null;
@@ -216,13 +214,27 @@ void main() {
 
     await manager.methodCallhandler(
       const MethodCall('onHostExited', <String, Object>{
-        'code': 3221225477,
-        'unexpected': true,
+        'exitCode': 3221225477,
       }),
     );
 
     expect(manager.value, isFalse);
     expect(observedCode, 3221225477);
-    expect(observedUnexpected, isTrue);
+  });
+
+  test('onBrowserCreated ignores stale pending entry after onHostExited race', () async {
+    final manager = WebviewManager();
+    await manager.initialize();
+    final pendingIndex = manager.nextIndex;
+    manager.createWebView();
+
+    await manager.methodCallhandler(
+      const MethodCall('onHostExited', <String, Object>{'exitCode': 1}),
+    );
+    expect(manager.value, isFalse);
+
+    // Simulates an in-flight create() completing after onHostExited cleared
+    // _tempWebViews: must be a safe no-op rather than throwing a null check.
+    expect(() => manager.onBrowserCreated(pendingIndex, 99), returnsNormally);
   });
 }

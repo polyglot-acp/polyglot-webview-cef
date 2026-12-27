@@ -851,15 +851,17 @@ namespace webview_cef {
 		m_handler->setHostVisible(visible);
 	}
 
-	void WebviewPlugin::closeAllBrowsers(bool force_close){
+	void WebviewPlugin::closeAllBrowsers(bool force_close,
+	                                     std::function<void()> on_all_closed){
 		if (m_handler) {
+			if (on_all_closed) {
+				m_handler->setOnAllBrowsersClosed(std::move(on_all_closed));
+			}
 			m_handler->CloseAllBrowsers(force_close);
+		} else if (on_all_closed) {
+			on_all_closed();
 		}
 		m_renderers.clear();
-	}
-
-	size_t WebviewPlugin::liveBrowserCount() const{
-		return m_handler ? m_handler->browserCount() : 0;
 	}
 	
 	int WebviewPlugin::cursorAction(WValue *args, std::string name) {
