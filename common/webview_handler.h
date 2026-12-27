@@ -161,6 +161,14 @@ public:
     // Request that all existing browser windows close.
     void CloseAllBrowsers(bool force_close);
 
+    // Invokes |callback| on the CEF UI thread once all live browsers have
+    // completed OnBeforeClose (immediately if 0 browsers are currently live).
+    void setOnAllBrowsersClosed(std::function<void()> callback);
+
+    // Notify all browsers whether the host viewport is visible so Chromium
+    // suspends/resumes compositing when hidden.
+    void setHostVisible(bool visible);
+
     void closeBrowser(int browserId);
     void createBrowser(std::string url, std::function<void(int)> callback);
 
@@ -215,6 +223,9 @@ private:
     // List of existing browser windows. Only accessed on the CEF UI thread.
     std::unordered_map<int, browser_info> browser_map_;
     std::deque<PendingPopupInfo> pending_popups_;
+    size_t live_browser_count_ = 0;
+    bool host_visible_ = true;
+    std::function<void()> on_all_browsers_closed_;
 
     std::unordered_map<std::string, std::function<void(CefRefPtr<CefValue>)>> js_callbacks_;
 

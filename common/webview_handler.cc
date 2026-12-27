@@ -159,6 +159,7 @@ bool WebviewHandler::OnConsoleMessage(CefRefPtr<CefBrowser> browser,
 
 void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
     CEF_REQUIRE_UI_THREAD();
+    ++live_browser_count_;
     if (!browser->IsPopup()) {
         browser_map_.emplace(browser->GetIdentifier(), browser_info());
         browser_map_[browser->GetIdentifier()].browser = browser;
@@ -173,6 +174,9 @@ void WebviewHandler::OnAfterCreated(CefRefPtr<CefBrowser> browser) {
         bi.dpi = info.dpi;
         browser_map_.emplace(id, std::move(bi));
         onPopupBrowserCreatedEvent(id, info.url);
+    }
+    if (!host_visible_ && browser->GetHost()) {
+        browser->GetHost()->WasHidden(true);
     }
 }
 
@@ -197,6 +201,13 @@ void WebviewHandler::OnBeforeClose(CefRefPtr<CefBrowser> browser) {
         if (onBrowserClosedEvent) {
             onBrowserClosedEvent(id);
         }
+    }
+    if (live_browser_count_ > 0) {
+        --live_browser_count_;
+    }
+    if (live_browser_count_ == 0 && on_all_browsers_closed_) {
+        auto cb = std::move(on_all_browsers_closed_);
+        cb();
     }
 }
 
@@ -312,16 +323,60 @@ void WebviewHandler::OnLoadEnd(CefRefPtr<CefBrowser> browser, CefRefPtr<CefFrame
 }
 
 void WebviewHandler::CloseAllBrowsers(bool force_close) {
-    current_focused_browser_ = nullptr;
-    if (browser_map_.empty()){
+#ifndef OS_MAC
+    if (!CefCurrentlyOn(TID_UI)) {
+        CefPostTask(TID_UI, base::BindOnce(&WebviewHandler::CloseAllBrowsers, this, force_close));
         return;
     }
-    
-    for (auto& it : browser_map_){
-        it.second.browser->GetHost()->CloseBrowser(force_close);
+#endif
+    current_focused_browser_ = nullptr;
+    if (browser_map_.empty()){
+        if (live_browser_count_ == 0 && on_all_browsers_closed_) {
+            auto cb = std::move(on_all_browsers_closed_);
+            cb();
+        }
+        return;
+    }
+
+    // Move out before closing so a synchronous OnBeforeClose cannot invalidate
+    // iteration over browser_map_.
+    auto browsers = std::move(browser_map_);
+    browser_map_.clear();
+    for (auto& it : browsers){
+        if (it.second.browser && it.second.browser->GetHost()) {
+            it.second.browser->GetHost()->CloseBrowser(force_close);
+        }
         it.second.browser = nullptr;
     }
-    browser_map_.clear();
+}
+
+void WebviewHandler::setOnAllBrowsersClosed(std::function<void()> callback) {
+#ifndef OS_MAC
+    if (!CefCurrentlyOn(TID_UI)) {
+        CefPostTask(TID_UI, base::BindOnce(&WebviewHandler::setOnAllBrowsersClosed, this, std::move(callback)));
+        return;
+    }
+#endif
+    on_all_browsers_closed_ = std::move(callback);
+    if (on_all_browsers_closed_ && live_browser_count_ == 0) {
+        auto cb = std::move(on_all_browsers_closed_);
+        cb();
+    }
+}
+
+void WebviewHandler::setHostVisible(bool visible) {
+#ifndef OS_MAC
+    if (!CefCurrentlyOn(TID_UI)) {
+        CefPostTask(TID_UI, base::BindOnce(&WebviewHandler::setHostVisible, this, visible));
+        return;
+    }
+#endif
+    host_visible_ = visible;
+    for (auto& kv : browser_map_) {
+        if (kv.second.browser && kv.second.browser->GetHost()) {
+            kv.second.browser->GetHost()->WasHidden(!visible);
+        }
+    }
 }
 
 void WebviewHandler::closeBrowser(int browserId)
