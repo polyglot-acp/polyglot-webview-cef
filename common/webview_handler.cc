@@ -50,6 +50,22 @@ std::string GetDataURI(const std::string& data, const std::string& mime_type) {
         .ToString();
 }
 
+std::string EscapeHtml(const std::string& raw) {
+    std::string out;
+    out.reserve(raw.size());
+    for (const char ch : raw) {
+        switch (ch) {
+            case '&': out += "&amp;"; break;
+            case '<': out += "&lt;"; break;
+            case '>': out += "&gt;"; break;
+            case '"': out += "&quot;"; break;
+            case '\'': out += "&#39;"; break;
+            default: out.push_back(ch); break;
+        }
+    }
+    return out;
+}
+
 }  // namespace
 
 WebviewHandler::WebviewHandler() {
@@ -286,17 +302,32 @@ void WebviewHandler::OnLoadError(CefRefPtr<CefBrowser> browser,
         return;
     }
 
-    // Don't display an error for downloaded files.
-    if (errorCode == ERR_ABORTED)
+    // Don't overwrite the active page for aborted/downloaded navigations or
+    // external app-launch protocol probes (e.g. linear://, figma://, notion://,
+    // slack://) where Chromium declines the unknown scheme and keeps the web
+    // page intact.
+    if (errorCode == ERR_ABORTED || errorCode == ERR_UNKNOWN_URL_SCHEME) {
         return;
-    
-    // Display a load error message using a data: URI.
+    }
+
+    // Display a load error message using a data: URI with escaped content and
+    // system dark/light color-scheme support.
+    const std::string escapedUrl = EscapeHtml(failedUrl.ToString());
+    const std::string escapedError = EscapeHtml(errorText.ToString());
     std::stringstream ss;
-    ss << "<html><body bgcolor=\"white\">"
-    "<h2>Failed to load URL "
-    << std::string(failedUrl) << " with error " << std::string(errorText)
-    << " (" << errorCode << ").</h2></body></html>";
-    
+    ss << "<!doctype html><html><head><meta charset=\"utf-8\">"
+          "<meta name=\"color-scheme\" content=\"dark light\">"
+          "<title>Unable to load page</title>"
+          "<style>body{font-family:system-ui,-apple-system,sans-serif;"
+          "margin:40px auto;max-width:640px;padding:0 20px;line-height:1.5;}"
+          "h2{font-size:16px;font-weight:600;margin:0 0 8px;}"
+          "p{font-size:13px;opacity:.75;word-break:break-all;margin:0;}"
+          "</style></head><body>"
+          "<h2>Unable to load page</h2>"
+          "<p>" << escapedUrl << "</p>"
+          "<p>" << escapedError << " (" << errorCode << ")</p>"
+          "</body></html>";
+
     frame->LoadURL(GetDataURI(ss.str(), "text/html"));
 }
 
